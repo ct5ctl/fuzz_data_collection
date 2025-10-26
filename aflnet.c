@@ -2762,3 +2762,166 @@ u32 read_bytes_to_uint32(unsigned char* buf, unsigned int offset, int num_bytes)
   }
   return val;
 }
+
+/* Data collection functions for ML training dataset */
+
+/* Save training data entry to file in JSON format */
+void save_training_data_entry(training_data_entry_t* entry, u32 entry_id) {
+  u8 *fname = alloc_printf("%s/training_data/entry_%06u.json", out_dir, entry_id);
+  
+  // Create directory if it doesn't exist
+  u8 *dir_path = alloc_printf("%s/training_data", out_dir);
+  mkdir(dir_path, 0755);
+  ck_free(dir_path);
+  
+  FILE *fp = fopen(fname, "w");
+  if (!fp) {
+    WARNF("Cannot create training data file: %s", fname);
+    ck_free(fname);
+    return;
+  }
+  
+  fprintf(fp, "{\n");
+  fprintf(fp, "  \"entry_id\": %u,\n", entry_id);
+  fprintf(fp, "  \"timestamp\": %llu,\n", entry->timestamp);
+  fprintf(fp, "  \"state_sequence\": [");
+  for (u32 i = 0; i < entry->state_count; i++) {
+    fprintf(fp, "%u", entry->state_sequence[i]);
+    if (i < entry->state_count - 1) fprintf(fp, ", ");
+  }
+  fprintf(fp, "],\n");
+  fprintf(fp, "  \"state_count\": %u,\n", entry->state_count);
+  
+  // Interesting seed data (base64 encoded)
+  fprintf(fp, "  \"interesting_seed\": {\n");
+  fprintf(fp, "    \"length\": %u,\n", entry->interesting_seed_len);
+  fprintf(fp, "    \"data\": \"");
+  for (u32 i = 0; i < entry->interesting_seed_len; i++) {
+    fprintf(fp, "%02x", (unsigned char)entry->interesting_seed_data[i]);
+  }
+  fprintf(fp, "\"\n");
+  fprintf(fp, "  },\n");
+  
+  // Selected seed data (base64 encoded)
+  fprintf(fp, "  \"selected_seed\": {\n");
+  fprintf(fp, "    \"length\": %u,\n", entry->selected_seed_len);
+  fprintf(fp, "    \"data\": \"");
+  for (u32 i = 0; i < entry->selected_seed_len; i++) {
+    fprintf(fp, "%02x", (unsigned char)entry->selected_seed_data[i]);
+  }
+  fprintf(fp, "\"\n");
+  fprintf(fp, "  },\n");
+  
+  // Interesting seed response (base64 encoded)
+  fprintf(fp, "  \"interesting_response\": {\n");
+  fprintf(fp, "    \"length\": %u,\n", entry->interesting_response_len);
+  fprintf(fp, "    \"data\": \"");
+  for (u32 i = 0; i < entry->interesting_response_len; i++) {
+    fprintf(fp, "%02x", (unsigned char)entry->interesting_response_data[i]);
+  }
+  fprintf(fp, "\"\n");
+  fprintf(fp, "  },\n");
+  
+  // Selected seed response (base64 encoded)
+  fprintf(fp, "  \"selected_response\": {\n");
+  fprintf(fp, "    \"length\": %u,\n", entry->selected_response_len);
+  fprintf(fp, "    \"data\": \"");
+  for (u32 i = 0; i < entry->selected_response_len; i++) {
+    fprintf(fp, "%02x", (unsigned char)entry->selected_response_data[i]);
+  }
+  fprintf(fp, "\"\n");
+  fprintf(fp, "  }\n");
+  
+  fprintf(fp, "}\n");
+  fclose(fp);
+  ck_free(fname);
+}
+
+/* Get server response for a specific seed by replaying it */
+int get_seed_response(struct queue_entry* seed, u8** response_data, u32* response_len) {
+  if (!seed || !response_data || !response_len) return -1;
+  
+  // Initialize response data
+  *response_data = NULL;
+  *response_len = 0;
+  
+  // Create temporary socket
+  int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+  if (sockfd < 0) return -1;
+  
+  struct sockaddr_in serv_addr;
+  memset(&serv_addr, 0, sizeof(serv_addr));
+  serv_addr.sin_family = AF_INET;
+  serv_addr.sin_port = htons(net_port);
+  inet_pton(AF_INET, net_ip, &serv_addr.sin_addr.s_addr);
+  
+  // Connect to server
+  if (connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0) {
+    close(sockfd);
+    return -1;
+  }
+  
+  // Wait for server to be ready
+  usleep(server_wait_usecs);
+  
+  // Read seed file
+  FILE *fp = fopen(seed->fname, "rb");
+  if (!fp) {
+    close(sockfd);
+    return -1;
+  }
+  
+  u8 *seed_data = ck_alloc(seed->len);
+  u32 bytes_read = fread(seed_data, 1, seed->len, fp);
+  fclose(fp);
+  
+  if (bytes_read != seed->len) {
+    ck_free(seed_data);
+    close(sockfd);
+    return -1;
+  }
+  
+  // Extract regions from seed
+  u32 region_count = 0;
+  region_t *regions = (*extract_requests)(seed_data, seed->len, &region_count);
+  if (!regions || region_count == 0) {
+    ck_free(seed_data);
+    close(sockfd);
+    return -1;
+  }
+  
+  // Send messages and collect responses
+  char *temp_response_buf = NULL;
+  int temp_response_buf_size = 0;
+  
+  for (u32 i = 0; i < region_count; i++) {
+    u32 len = regions[i].end_byte - regions[i].start_byte + 1;
+    u8 *message_data = &seed_data[regions[i].start_byte];
+    
+    // Send message
+    if (net_send(sockfd, (struct timeval){0, 0}, (char*)message_data, len) != len) {
+      break;
+    }
+    
+    // Receive response
+    struct timeval timeout = {0, 0};
+    if (net_recv(sockfd, timeout, poll_wait_msecs, &temp_response_buf, &temp_response_buf_size)) {
+      break;
+    }
+  }
+  
+  // Copy response data
+  if (temp_response_buf && temp_response_buf_size > 0) {
+    *response_data = ck_alloc(temp_response_buf_size);
+    memcpy(*response_data, temp_response_buf, temp_response_buf_size);
+    *response_len = temp_response_buf_size;
+  }
+  
+  // Cleanup
+  ck_free(seed_data);
+  ck_free(regions);
+  if (temp_response_buf) ck_free(temp_response_buf);
+  close(sockfd);
+  
+  return (*response_data) ? 0 : -1;
+}

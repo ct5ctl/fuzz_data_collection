@@ -172,6 +172,7 @@ EXP_ST u32 queued_paths,              /* Total number of queued testcases */
            queued_favored,            /* Paths deemed favorable           */
            queued_with_cov,           /* Paths with new coverage bytes    */
            pending_not_fuzzed,        /* Queued but not done yet          */
+           training_data_count;       /* Number of training data entries collected */
            pending_favored,           /* Pending favored paths            */
            cur_skipped_paths,         /* Abandoned inputs in cur cycle    */
            cur_depth,                 /* Current path depth               */
@@ -777,6 +778,72 @@ void update_state_aware_variables(struct queue_entry *q, u8 dry_run)
     save_kl_messages_to_file(kl_messages, fname, 1, messages_sent);
     ck_free(temp_str);
     ck_free(fname);
+
+    // Collect training data for ML model
+    if (!dry_run) {
+      training_data_entry_t entry;
+      memset(&entry, 0, sizeof(entry));
+      
+      // Get current timestamp
+      entry.timestamp = get_cur_time();
+      
+      // Copy state sequence
+      entry.state_count = (state_count > 32) ? 32 : state_count;
+      memcpy(entry.state_sequence, state_sequence, entry.state_count * sizeof(u32));
+      
+      // Get interesting seed data (current kl_messages)
+      u32 interesting_seed_len = 0;
+      kliter_t(lms) *it;
+      for (it = kl_begin(kl_messages); it != kl_end(kl_messages); it = kl_next(it)) {
+        interesting_seed_len += kl_val(it)->msize;
+      }
+      
+      if (interesting_seed_len > 0) {
+        entry.interesting_seed_data = ck_alloc(interesting_seed_len);
+        entry.interesting_seed_len = interesting_seed_len;
+        
+        u32 offset = 0;
+        for (it = kl_begin(kl_messages); it != kl_end(kl_messages); it = kl_next(it)) {
+          memcpy(entry.interesting_seed_data + offset, kl_val(it)->mdata, kl_val(it)->msize);
+          offset += kl_val(it)->msize;
+        }
+      }
+      
+      // Get interesting seed response (current response)
+      if (response_buf && response_buf_size > 0) {
+        entry.interesting_response_data = ck_alloc(response_buf_size);
+        entry.interesting_response_len = response_buf_size;
+        memcpy(entry.interesting_response_data, response_buf, response_buf_size);
+      }
+      
+      // Get selected seed data (the seed that was used to generate this interesting seed)
+      if (q && q->fname) {
+        FILE *fp = fopen(q->fname, "rb");
+        if (fp) {
+          entry.selected_seed_data = ck_alloc(q->len);
+          entry.selected_seed_len = q->len;
+          fread(entry.selected_seed_data, 1, q->len, fp);
+          fclose(fp);
+          
+          // Get selected seed response by replaying it
+          u8 *selected_response = NULL;
+          u32 selected_response_len = 0;
+          if (get_seed_response(q, &selected_response, &selected_response_len) == 0) {
+            entry.selected_response_data = selected_response;
+            entry.selected_response_len = selected_response_len;
+          }
+        }
+      }
+      
+      // Save training data entry
+      save_training_data_entry(&entry, training_data_count++);
+      
+      // Cleanup
+      if (entry.interesting_seed_data) ck_free(entry.interesting_seed_data);
+      if (entry.interesting_response_data) ck_free(entry.interesting_response_data);
+      if (entry.selected_seed_data) ck_free(entry.selected_seed_data);
+      if (entry.selected_response_data) ck_free(entry.selected_response_data);
+    }
 
     //Update the IPSM graph
     if (state_count > 1) {
@@ -9256,6 +9323,9 @@ int main(int argc, char** argv) {
   check_binary(argv[optind]);
 
   start_time = get_cur_time();
+
+  // Initialize training data collection counter
+  training_data_count = 0;
 
   if (qemu_mode)
     use_argv = get_qemu_argv(argv[0], argv + optind, argc - optind);

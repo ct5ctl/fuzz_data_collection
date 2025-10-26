@@ -163,4 +163,25 @@ u32 read_bytes_to_uint32(unsigned char* buf, unsigned int offset, int num_bytes)
 void init_message_code_map();
 void destroy_message_code_map();
 
+/* Data collection functions for ML training dataset */
+typedef struct {
+  u8* interesting_seed_data;     /* Interesting seed data */
+  u32 interesting_seed_len;      /* Length of interesting seed */
+  u8* selected_seed_data;        /* Selected seed data */
+  u32 selected_seed_len;         /* Length of selected seed */
+  u8* interesting_response_data; /* Server response to interesting seed */
+  u32 interesting_response_len;  /* Length of interesting response */
+  u8* selected_response_data;    /* Server response to selected seed */
+  u32 selected_response_len;     /* Length of selected response */
+  u32 state_sequence[32];        /* State sequence */
+  u32 state_count;               /* Number of states */
+  u64 timestamp;                 /* Timestamp when collected */
+} training_data_entry_t;
+
+/* Save training data entry to file */
+void save_training_data_entry(training_data_entry_t* entry, u32 entry_id);
+
+/* Get server response for a specific seed */
+int get_seed_response(struct queue_entry* seed, u8** response_data, u32* response_len);
+
 #endif /* __AFLNET_H */
